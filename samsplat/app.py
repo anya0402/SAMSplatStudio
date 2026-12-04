@@ -1,0 +1,242 @@
+"""One FastAPI process: Gradio UI at /, SuperSplat editor at /editor/, our API at /api/."""
+import json
+from pathlib import Path
+
+import gradio as gr
+import numpy as np
+from fastapi import FastAPI, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.staticfiles import StaticFiles
+
+from samsplat import scene
+
+here = Path(__file__).parent
+editor_dir = here.parent / "editor-dist"
+
+app = FastAPI(title="SAMSplat Studio")
+
+
+# ---- API (used by the editor iframe) ----
+def get_scene(scene_id):
+    if scene_id not in scene.scenes:
+        raise HTTPException(404, f"Unknown scene {scene_id}")
+    return scene.scenes[scene_id]
+
+
+@app.get("/api/scenes/{scene_id}/room.ply")
+def room_ply(scene_id: str):
+    return FileResponse(get_scene(scene_id)["dir"] / "room.ply")
+
+
+@app.get("/api/scenes/{scene_id}/labels.bin")
+def labels_bin(scene_id: str):
+    labels = get_scene(scene_id)["labels"]
+    if labels is None:
+        raise HTTPException(404, "This scene has no labels.")
+    return Response(labels.astype("<i4").tobytes(), media_type="application/octet-stream")
+
+
+@app.get("/api/furniture/{furniture_id}.ply")
+def furniture_ply(furniture_id: str):
+    if furniture_id not in scene.furniture:
+        raise HTTPException(404, f"Unknown furniture {furniture_id}")
+    return FileResponse(scene.furniture[furniture_id]["path"])
+
+
+@app.post("/api/scenes/{scene_id}/export")
+async def export_scene(scene_id: str, ply: UploadFile, provenance: UploadFile, manifest: str = Form()):
+    get_scene(scene_id)
+    try:
+        rows = np.frombuffer(await provenance.read(), "<i4").reshape(-1, 2)
+        result = scene.export(scene_id, await ply.read(), rows, json.loads(manifest))
+    except (ValueError, KeyError, TypeError) as e:
+        raise HTTPException(400, f"Export rejected: {e}")
+    return {"exportId": result["id"], "rows": result["rows"], "warnings": result["warnings"]}
+
+
+# ---- UI ----
+CSS = """
+#samsplat-editor-frame { width: 100%; height: calc(100vh - 96px); min-height: 520px; display: block;
+  border: 1px solid #888; border-radius: 6px; background: #1b1b1b; }
+.samsplat-panel { max-height: calc(100vh - 96px); overflow-y: auto; gap: 6px !important;
+  flex-wrap: nowrap !important; flex-direction: column !important; }
+.samsplat-panel > * { flex-shrink: 0 !important; }
+"""
+IFRAME = '<iframe id="samsplat-editor-frame" src="/editor/" allow="fullscreen; clipboard-read; clipboard-write"></iframe>'
+
+# Gradio runs each js= step in the browser, then feeds the list it returns to the Python function.
+# `res` is a hidden textbox that receives the editor's answer as a JSON string. (A .then() after a
+# js-only event never fires in Gradio 5.50, so every editor call is a Python event with a js step.)
+JS_LOAD = "async (res, scene) => [await SAMSplat.run('loadScene', JSON.parse(scene)), scene]"
+JS_SELECT = "async (res, ids) => [await SAMSplat.run('selectSegments', {ids}), ids]"
+JS_EXPAND = "async (res) => [await SAMSplat.run('selectionSegments')]"
+JS_REMOVE = "async (res) => [await SAMSplat.run('removeSelection')]"
+JS_UNDO = "async (res) => [await SAMSplat.run('undoRemoval')]"
+JS_IMPORT = "async (res, furn) => [await SAMSplat.run('importFurniture', JSON.parse(furn)), furn]"
+JS_EXPORT = "async (res) => [await SAMSplat.run('exportScene')]"
+JS_STATUS = """() => [JSON.stringify({ready: !!window.SAMSplat && SAMSplat.isReady(),
+  status: window.SAMSplat && SAMSplat.status(), webgpu: !!navigator.gpu, secure: window.isSecureContext})]"""
+
+
+def answer(res):
+    """Parse the editor's answer (from SAMSplat.run), raising it as a Gradio error if it failed."""
+    try:
+        d = json.loads(res)
+    except ValueError:
+        raise gr.Error("No answer from the editor. Is the page fully loaded?")
+    if not d["ok"]:
+        raise gr.Error(d["error"])
+    return d["result"]
+
+
+def load(room, labels, names):
+    if not room:
+        raise gr.Error("Choose a room PLY file first.")
+    try:
+        s = scene.add_scene(room, labels, names, Path(room).stem)
+    except Exception as e:
+        raise gr.Error(str(e))
+    if not labels:
+        gr.Info("No labels file: semantic selection needs a labels file. SuperSplat's own tools still work.")
+    base = f"/api/scenes/{s['id']}"
+    info = {"sceneId": s["id"], "roomUrl": base + "/room.ply", "name": s["name"],
+            "labelsUrl": base + "/labels.bin" if labels else None}
+    choices = [(f"{name} · id {i} · {count:,}", i) for i, name, count in s["segments"]]
+    return json.dumps(info), gr.update(choices=choices, value=[])
+
+
+def loaded(res, scene_info):
+    gr.Info(f"Loaded {answer(res)['count']:,} Gaussians.")
+
+
+def reset(confirm, scene_info):
+    if not scene_info:
+        raise gr.Error("Load a scene first.")
+    if not confirm:
+        raise gr.Error("Tick 'Confirm: discard all edits' first.")
+    return [], False
+
+
+def selected(res, ids):
+    answer(res)  # the status panel shows the selection count
+
+
+def expanded(res):
+    ids = answer(res)["ids"]
+    if not ids:
+        gr.Info("No labelled segment is selected in the editor.")
+    return ids
+
+
+def removed(res):
+    r = answer(res)
+    gr.Info(f"Removed {r['removed']:,} Gaussians ({r['remaining']:,} remain).")
+    return []
+
+
+def undone(res):
+    gr.Info(f"Restored {answer(res)['restored']:,} Gaussians.")
+
+
+def add_furniture(path, segment, scene_info):
+    if not scene_info:
+        raise gr.Error("Load a scene first.")
+    if not path:
+        raise gr.Error("Choose a furniture PLY file first.")
+    try:
+        f = scene.add_furniture(json.loads(scene_info)["sceneId"], path, Path(path).stem,
+                                None if segment is None else int(segment))
+    except Exception as e:
+        raise gr.Error(str(e))
+    return json.dumps({"furnitureId": f["id"], "url": f"/api/furniture/{f['id']}.ply", "name": f["name"]})
+
+
+def imported(res, furn):
+    gr.Info(f"Furniture imported ({answer(res)['count']:,} Gaussians). Position it with SuperSplat's move/rotate/scale tools.")
+
+
+def exported(res):
+    r = answer(res)
+    for w in r["warnings"]:
+        gr.Warning(w)
+    folder = scene.data_dir() / "exports" / r["exportId"]
+    return [str(folder / f) for f in ("scene.ply", "labels.npy", "manifest.json")]
+
+
+def status_text(snap):
+    s = json.loads(snap)
+    if not s["ready"]:
+        if not s["secure"]:
+            why = "this page is not a secure context, so the browser hides WebGPU. Open it via http://127.0.0.1 or localhost."
+        elif not s["webgpu"]:
+            why = "this browser has no WebGPU (navigator.gpu). Use a current Chrome or Edge."
+        else:
+            why = "waiting for /editor/ (is it built? python scripts/build_editor.py)"
+        return f"**Editor not ready:** {why}"
+    st = s["status"]
+    if not st or not st["room"]:
+        return "Editor ready. No scene loaded."
+    room = st["room"]
+    text = f"Room: {room['total']:,} Gaussians, {room['selected']:,} selected, {room['deleted']:,} removed."
+    if st["furniture"]:
+        text += " Furniture: " + ", ".join(f"{f['name']} ({f['total']:,})" for f in st["furniture"]) + "."
+    if not st["labelsLoaded"]:
+        text += "  \nNo labels: semantic selection needs a labels file."
+    return text
+
+
+with gr.Blocks(title="SAMSplat Studio", head='<script src="/samsplat-static/bridge.js"></script>', css=CSS) as demo:
+    # Hidden textboxes carry browser-side values (gr.State is invisible to js steps).
+    res = gr.Textbox(visible=False)
+    scene_info = gr.Textbox(visible=False)
+    furn_info = gr.Textbox(visible=False)
+    snapshot = gr.Textbox(visible=False)
+
+    with gr.Row(equal_height=False):
+        with gr.Column(scale=3, min_width=480):
+            gr.HTML(IFRAME)
+        with gr.Column(scale=1, min_width=340, elem_classes="samsplat-panel"):
+            status = gr.Markdown("Starting...")
+            room_f = gr.File(label="Room PLY (3D Gaussian splat)", height=116, file_types=[".ply"], type="filepath")
+            labels_f = gr.File(label="Labels .npy (one int per Gaussian, negative = none)", height=116, file_types=[".npy"], type="filepath")
+            names_f = gr.File(label="Segment names .json (optional)", height=116, file_types=[".json"], type="filepath")
+            load_btn = gr.Button("Load scene", variant="primary")
+            segments = gr.CheckboxGroup(label="Segments", choices=[])
+            clear_btn = gr.Button("Clear", size="sm")
+            expand_btn = gr.Button("Expand editor selection → segments", size="sm")
+            remove_btn = gr.Button("Remove selected", variant="stop")
+            undo_btn = gr.Button("Undo last removal", size="sm")
+            confirm = gr.Checkbox(label="Confirm: discard all edits")
+            reset_btn = gr.Button("Reset to original", size="sm")
+            furn_f = gr.File(label="Furniture PLY", height=116, file_types=[".ply"], type="filepath")
+            furn_seg = gr.Number(label="Segment id for this furniture (optional)", value=None, precision=0)
+            furn_btn = gr.Button("Import furniture")
+            export_btn = gr.Button("Export scene", variant="primary")
+            files = gr.File(label="Exported files", file_count="multiple", interactive=False)
+
+    load_btn.click(load, [room_f, labels_f, names_f], [scene_info, segments]).success(
+        loaded, [res, scene_info], None, js=JS_LOAD)
+    reset_btn.click(reset, [confirm, scene_info], [segments, confirm]).success(
+        loaded, [res, scene_info], None, js=JS_LOAD)
+    segments.input(selected, [res, segments], None, js=JS_SELECT)
+    clear_btn.click(lambda: [], None, segments).then(selected, [res, segments], None, js=JS_SELECT)
+    expand_btn.click(expanded, [res], [segments], js=JS_EXPAND)
+    remove_btn.click(removed, [res], [segments], js=JS_REMOVE)
+    undo_btn.click(undone, [res], None, js=JS_UNDO)
+    furn_btn.click(add_furniture, [furn_f, furn_seg, scene_info], [furn_info]).success(
+        imported, [res, furn_info], None, js=JS_IMPORT)
+    export_btn.click(exported, [res], [files], js=JS_EXPORT)
+    gr.Timer(1.5).tick(status_text, [snapshot], [status], js=JS_STATUS, show_progress="hidden", queue=False)
+
+
+# ---- mounts ----
+if (editor_dir / "index.html").is_file():
+    app.mount("/editor", StaticFiles(directory=editor_dir, html=True))
+else:
+    @app.get("/editor/{path:path}")
+    def editor_missing(path: str = ""):
+        return HTMLResponse("<h2>The editor is not built.</h2><p>Run <code>python scripts/build_editor.py</code>, then reload.</p>", 503)
+
+# Gradio already serves its own fonts and assets from /static, so ours lives at /samsplat-static.
+app.mount("/samsplat-static", StaticFiles(directory=here / "static"))
+app = gr.mount_gradio_app(app, demo, path="/", ssr_mode=False, allowed_paths=[str(scene.data_dir())])

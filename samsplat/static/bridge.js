@@ -1,0 +1,75 @@
+// window.SAMSplat: talks to the SuperSplat editor iframe by postMessage (protocol: channel 'samsplat').
+(() => {
+  const FRAME = 'samsplat-editor-frame';
+  const LONG = ['loadScene', 'importFurniture', 'exportScene'];
+  const frame = () => document.getElementById(FRAME);
+  const pending = {};  // request id -> {resolve, reject, timer}
+  let counter = 0, ready = false, resolveReady, readyPromise, sceneId = null, lastStatus = null;
+
+  function reset() {  // called at start and whenever the iframe reloads
+    ready = false; sceneId = null; lastStatus = null;
+    readyPromise = new Promise(r => { resolveReady = r; });
+  }
+  function markReady() { ready = true; resolveReady(); }
+
+  window.addEventListener('message', e => {
+    const f = frame(), m = e.data;
+    if (e.origin !== location.origin || !f || e.source !== f.contentWindow) return;
+    if (!m || m.channel !== 'samsplat') return;
+    if (m.type === 'ready') markReady();
+    else if (m.type === 'status') lastStatus = m.payload;
+    else if (pending[m.id]) {
+      const p = pending[m.id];
+      delete pending[m.id];
+      clearTimeout(p.timer);
+      if (m.ok) p.resolve(m.payload || {});
+      else p.reject(new Error(m.error?.message || 'Editor request failed'));
+    }
+  });
+
+  function send(type, payload, ms) {
+    return new Promise((resolve, reject) => {
+      const f = frame();
+      if (!f) return reject(new Error('The editor frame is not on the page.'));
+      const id = 'r' + (++counter);
+      const timer = setTimeout(() => {
+        delete pending[id];
+        reject(new Error(`The editor did not answer '${type}' within ${ms / 1000} s.`));
+      }, ms);
+      pending[id] = { resolve, reject, timer };
+      f.contentWindow.postMessage({ channel: 'samsplat', id, type, payload }, location.origin);
+    });
+  }
+
+  async function request(type, payload = {}) {
+    if (!ready) await Promise.race([readyPromise, new Promise(r => setTimeout(r, 30000))]);
+    if (!ready) throw new Error('The editor is not ready. Is /editor/ built and loading?');
+    if (type !== 'loadScene' && type !== 'getStatus') {
+      if (!sceneId) throw new Error('Load a scene first.');
+      payload = { ...payload, sceneId };
+    }
+    if (type === 'exportScene') payload.uploadUrl = `/api/scenes/${sceneId}/export`;
+    const result = await send(type, payload, LONG.includes(type) ? 120000 : 30000);
+    if (type === 'loadScene') sceneId = payload.sceneId;
+    if (type !== 'getStatus') lastStatus = await send('getStatus', {}, 30000).catch(() => lastStatus);
+    return result;
+  }
+
+  reset();
+  setInterval(() => {  // Gradio creates the iframe after this script runs, so find it here
+    const f = frame();
+    if (f && !f.dataset.watched) { f.dataset.watched = 1; f.addEventListener('load', reset); }
+    if (f && !ready) send('ping', {}, 3000).then(markReady, () => {});
+  }, 1000);
+
+  window.SAMSplat = {
+    request,
+    status: () => lastStatus,
+    isReady: () => ready,
+    // For Gradio js handlers: never throws, resolves to a JSON string {ok, result} or {ok, error}
+    run: async (type, payload) => {
+      try { return JSON.stringify({ ok: true, result: await request(type, payload) }); }
+      catch (e) { return JSON.stringify({ ok: false, error: e.message }); }
+    },
+  };
+})();

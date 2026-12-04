@@ -1,0 +1,14 @@
+# SAMSplat Studio conda environment (macOS arm64/x86_64 and Linux x86_64/aarch64).
+#   conda env create -f environment.yml
+#   conda activate samsplat
+# Node.js is only needed to build the SuperSplat editor (scripts/build_editor.py).
+name: samsplat
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - nodejs>=20.19
+  - git
+  - pip:
+      - -r requirements.txt

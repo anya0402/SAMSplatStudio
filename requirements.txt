@@ -1,0 +1,6 @@
+fastapi
+uvicorn
+gradio==5.50.0
+numpy
+plyfile
+python-multipart

@@ -1,0 +1,413 @@
+diff --git a/src/edit-history.ts b/src/edit-history.ts
+index ef5fe7f..ac77ab3 100644
+--- a/src/edit-history.ts
++++ b/src/edit-history.ts
+@@ -122,6 +122,15 @@ class EditHistory {
+         });
+     }
+ 
++    // SAMSplat: drop history without destroying the ops (clear() would destroy an AddSplatOp's splat)
++    forget() {
++        return this.queue(() => {
++            this.history = [];
++            this.cursor = 0;
++            this.fireEvents();
++        });
++    }
++
+     // Remove all operations that reference a specific selection shape. Called
+     // when a shape tool deactivates: the volume is transient tool state, so
+     // its ops must not linger in history as steps that visibly change nothing.
+diff --git a/src/editor-api.ts b/src/editor-api.ts
+index 956307f..17c8177 100644
+--- a/src/editor-api.ts
++++ b/src/editor-api.ts
+@@ -547,6 +547,26 @@ const createEditorAPI = (events: Events, scene: Scene, editHistory: EditHistory,
+                     settings
+                 );
+             },
++            // SAMSplat: select instances of a layer from an externally computed mask
++            // (indexed by INSTANCE, 255 = hit, like the masks the GPU passes return).
++            // Pass a function to build the mask inside the command slot, after earlier
++            // queued edits (e.g. a delete, which compacts instances) have applied.
++            // Locked (hidden) instances are never selected. Ownership of the mask
++            // passes to the editor (it is recycled into the data processor pool).
++            byMask: async (
++                id: LayerId,
++                mask: Uint8Array | ((splat: Splat) => Uint8Array),
++                op: SelectionOp = 'replace',
++                options: SelectionOptions = {}
++            ) => {
++                const splat = layerById(id);
++                const settings = { ...options };
++                return await run(
++                    splat,
++                    async (ctx) => applyMask(ctx, splat, typeof mask === 'function' ? mask(splat) : mask, op, settings),
++                    settings
++                );
++            },
+             byProperty: async (
+                 id: LayerId,
+                 property: string,
+@@ -866,7 +886,7 @@ const createEditorAPI = (events: Events, scene: Scene, editHistory: EditHistory,
+ };
+ 
+ type EditorAPI = ReturnType<typeof createEditorAPI>;
+-export { createEditorAPI, intersectSelect, PUBLIC_OP };
++export { createEditorAPI, intersectSelect, isSelectionOp, PUBLIC_OP };
+ export type {
+     EditorAPI,
+     LayerId,
+diff --git a/src/main.ts b/src/main.ts
+index ea1c3e8..3ea1905 100644
+--- a/src/main.ts
++++ b/src/main.ts
+@@ -15,6 +15,7 @@ import { registerIframeApi } from './iframe-api';
+ import { registerPreferences } from './preferences';
+ import { registerPublishEvents } from './publish';
+ import { registerRenderEvents } from './render';
++import { registerSamsplatBridge } from './samsplat-bridge';
+ import { Scene } from './scene';
+ import { getSceneConfig } from './scene-config';
+ import { registerSelectionEvents } from './selection';
+@@ -317,6 +318,9 @@ const main = async () => {
+     // load async models
+     scene.start();
+ 
++    // SAMSplat Studio: postMessage bridge to the embedding page
++    registerSamsplatBridge(events, editor, editHistory);
++
+     // handle load params
+     const loadList = url.searchParams.getAll('load');
+     const filenameList = url.searchParams.getAll('filename');
+diff --git a/src/samsplat-bridge.ts b/src/samsplat-bridge.ts
+new file mode 100644
+index 0000000..e48f292
+--- /dev/null
++++ b/src/samsplat-bridge.ts
+@@ -0,0 +1,297 @@
++// SAMSplat Studio bridge: postMessage protocol between the embedding page and this editor.
++//
++// Row mapping for the room layer: the loader Morton-sorts the PLY, so
++//   file row f -> resource row r:  resource.source.order[r] = f   (PermutedChunkSource)
++//   instance i -> resource row r:  instances.sourceRow[i] = r     (deletion compacts instances)
++// hence label(i) = labels[order[sourceRow[i]]] = labelByRow[sourceRow[i]].
++import { MemoryFileSystem } from '@playcanvas/splat-transform';
++
++import type { EditHistory } from './edit-history';
++import type { EditorAPI } from './editor-api';
++import { isSelectionOp } from './editor-api';
++import type { Events } from './events';
++import { PermutedChunkSource } from './io';
++import type { Splat } from './splat';
++import { exportInstanceOrder, exportMatrix, writeSplatFile } from './splat-serialize';
++import type { SerializeSettings } from './splat-serialize';
++import { State } from './splat-state';
++
++class BridgeError extends Error {
++    constructor(readonly code: string, message: string) {
++        super(message);
++    }
++}
++
++type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
++
++const TYPES = ['ping', 'getStatus', 'loadScene', 'selectSegments', 'selectionSegments', 'removeSelection',
++    'undoRemoval', 'importFurniture', 'exportScene'];
++
++const registerSamsplatBridge = (events: Events, editor: EditorAPI, editHistory: EditHistory) => {
++    if (window.parent === window) return; // not embedded
++
++    let sceneId: string | null = null;
++    let room: Splat | null = null;
++    let labelByRow: Int32Array | null = null;
++    const furniture = new Map<Splat, string>(); // layer -> furnitureId
++
++    const post = (message: object) => window.parent.postMessage({ channel: 'samsplat', ...message }, location.origin);
++    const inQueue = <T>(fn: () => T | Promise<T>) => events.invoke('queue', fn) as Promise<T>;
++    const fileRows = (splat: Splat) => {
++        const source = splat.resource.source;
++        return source instanceof PermutedChunkSource ? source.order : null; // order[resourceRow] = fileRow
++    };
++
++    // ---- status
++
++    const status = () => ({
++        sceneId,
++        room: room && { total: room.instances.count, selected: room.instances.numSelected, deleted: room.instances.numRemoved },
++        furniture: [...furniture].map(([s, furnitureId]) => ({ furnitureId, name: s.name, total: s.instances.count })),
++        canUndo: editHistory.canUndo(),
++        canRedo: editHistory.canRedo(),
++        labelsLoaded: labelByRow !== null
++    });
++
++    let timer: ReturnType<typeof setTimeout>;
++    const scheduleStatus = () => {
++        clearTimeout(timer);
++        timer = setTimeout(() => post({ type: 'status', payload: status() }), 250);
++    };
++    editor.on('documentChanged', scheduleStatus);
++    editor.on('selectionChanged', scheduleStatus);
++    editor.on('historyChanged', scheduleStatus);
++
++    // ---- helpers
++
++    const apiUrl = (v: unknown) => {
++        if (typeof v !== 'string' || !v.startsWith('/api/') || v.includes('\\')) {
++            throw new BridgeError('invalid_request', 'URLs must be same-origin paths starting with /api/.');
++        }
++        const url = new URL(v, location.origin);
++        if (url.origin !== location.origin) throw new BridgeError('invalid_request', 'URL must be same-origin.');
++        return url;
++    };
++    const str = (v: unknown) => {
++        if (typeof v !== 'string' || !v) throw new BridgeError('invalid_request', 'Expected a non-empty string.');
++        return v;
++    };
++    const intArray = (v: unknown) => {
++        if (!Array.isArray(v) || v.length > 100000 || !v.every(Number.isInteger)) {
++            throw new BridgeError('invalid_request', 'ids must be an array of at most 100000 integers.');
++        }
++        return v as number[];
++    };
++    const requireRoom = () => {
++        if (!room || !labelByRow) throw new BridgeError('no_scene', 'No room with labels is loaded.');
++        return room;
++    };
++
++    // select exactly the given segments; negative ids never match
++    const selectSegments = async (splat: Splat, ids: number[]) => {
++        const wanted = new Set(ids);
++        // the mask is built inside the queue slot so it sees instances after any queued deletion
++        await editor.selection.byMask(splat.uid, (s) => {
++            const { count, sourceRow } = s.instances;
++            const mask = new Uint8Array(count);
++            for (let i = 0; i < count; i++) {
++                const id = labelByRow[sourceRow[i]];
++                if (id >= 0 && wanted.has(id)) mask[i] = 255;
++            }
++            return mask;
++        });
++        return splat.instances.numSelected;
++    };
++
++    const importSplat = async (url: URL, name: string) => {
++        const imported = await editor.files.importUrl(url.href, decodeURIComponent(url.pathname.split('/').pop()));
++        const splat = (events.invoke('scene.allSplats') as Splat[]).find((s) => s.uid === imported.createdLayer);
++        splat.name = name;
++        editor.layers.setActive(splat.uid);
++        return splat;
++    };
++
++    // ---- handlers (the payload is already known to be an object)
++
++    const handlers: Record<string, (p: Json) => Promise<unknown> | unknown> = {
++        ping: () => ({}),
++
++        getStatus: () => status(),
++
++        loadScene: async (p) => {
++            const roomUrl = apiUrl(p.roomUrl);
++            const labelsUrl = p.labelsUrl === null ? null : apiUrl(p.labelsUrl);
++            const name = str(p.name);
++            let labels: Int32Array | null = null;
++            if (labelsUrl) { // before touching the scene, so a failure leaves it intact
++                const response = await fetch(labelsUrl);
++                if (!response.ok) throw new BridgeError('labels_fetch_failed', `Labels download failed (HTTP ${response.status}).`);
++                const buffer = await response.arrayBuffer();
++                if (buffer.byteLength % 4) throw new BridgeError('labels_invalid', 'Labels are not int32 values.');
++                labels = new Int32Array(buffer);
++            }
++
++            sceneId = room = labelByRow = null;
++            furniture.clear();
++            events.fire('scene.clear');
++            const splat = await importSplat(roomUrl, name);
++            // the import is an undoable edit; forget() drops it without destroying the room layer
++            await editHistory.forget();
++            sceneId = str(p.sceneId);
++            room = splat;
++            events.fire('camera.focus');
++
++            if (labels) {
++                const order = fileRows(splat);
++                const rows = order ? order.length : splat.resource.source.meta.numGaussians;
++                if (labels.length !== rows) {
++                    throw new BridgeError('labels_mismatch', `Labels have ${labels.length} entries, the room has ${rows} Gaussians.`);
++                }
++                labelByRow = new Int32Array(rows);
++                for (let r = 0; r < rows; r++) labelByRow[r] = labels[order ? order[r] : r];
++            }
++            scheduleStatus();
++            return { count: splat.instances.count, labelsLoaded: labelByRow !== null };
++        },
++
++        selectSegments: async (p) => {
++            const ids = intArray(p.ids);
++            return { selected: await selectSegments(requireRoom(), ids) };
++        },
++
++        selectionSegments: async () => {
++            const splat = requireRoom();
++            const ids = await inQueue(() => {
++                const { count, sourceRow, flags } = splat.instances;
++                const found = new Set<number>();
++                for (let i = 0; i < count; i++) {
++                    if ((flags[i] & State.selected) && labelByRow[sourceRow[i]] >= 0) found.add(labelByRow[sourceRow[i]]);
++                }
++                return [...found].sort((a, b) => a - b);
++            });
++            return { ids, selected: await selectSegments(splat, ids) };
++        },
++
++        removeSelection: async () => {
++            const splat = requireRoom();
++            if (!splat.instances.numSelected) throw new BridgeError('empty_selection', 'No Gaussians are selected.');
++            const result = await editor.selection.delete(splat.uid);
++            return { removed: result.affected, remaining: splat.instances.count };
++        },
++
++        // undo selection-only entries on top of history plus exactly one room removal
++        undoRemoval: async () => {
++            const splat = requireRoom();
++            let steps = 0;
++            for (let i = editHistory.cursor - 1; i >= 0; i--) {
++                const op = editHistory.history[i];
++                steps++;
++                if (isSelectionOp(op)) continue;
++                if (op.name !== 'removeInstances' || (op as unknown as { splat: Splat }).splat !== splat) {
++                    throw new BridgeError('undo_blocked', `The latest edit is '${op.name}'; undo it first with Ctrl+Z.`);
++                }
++                const before = splat.instances.count;
++                while (steps--) await editor.history.undo();
++                return { restored: splat.instances.count - before };
++            }
++            throw new BridgeError('nothing_to_undo', 'There is no room removal to undo.');
++        },
++
++        importFurniture: async (p) => {
++            requireRoom();
++            const furnitureId = str(p.furnitureId);
++            const splat = await importSplat(apiUrl(p.url), str(p.name));
++            furniture.set(splat, furnitureId);
++            scheduleStatus();
++            return { count: splat.instances.count };
++        },
++
++        exportScene: async (p) => {
++            const uploadUrl = apiUrl(p.uploadUrl);
++            const roomSplat = requireRoom();
++
++            // one queue slot, so rows, provenance and manifest describe the same document state
++            const { ply, provenance, manifest } = await inQueue(async () => {
++                const layers = (events.invoke('scene.allSplats') as Splat[]).filter((s) => s.visible);
++                const kinds = layers.map((s) => {
++                    if (s === roomSplat) return { kind: 'room' };
++                    if (furniture.has(s)) return { kind: 'furniture', furnitureId: furniture.get(s) };
++                    throw new BridgeError('unsupported_layer', `Layer '${s.name}' is neither the room nor imported furniture; hide or delete it.`);
++                });
++
++                const settings: SerializeSettings = {
++                    selected: false, minOpacity: 0, removeInvalid: false, antiAlias: events.invoke('view.antiAlias')
++                };
++                const orders = await exportInstanceOrder(layers, settings);
++
++                // provenance: [layerIndex, fileRow] per exported row, in serializer order
++                const pairs: number[] = [];
++                layers.forEach((s, layerIndex) => {
++                    const order = fileRows(s);
++                    for (const i of orders[layerIndex]) {
++                        const r = s.instances.sourceRow[i];
++                        pairs.push(layerIndex, order ? order[r] : r);
++                    }
++                });
++
++                const { count, palette } = roomSplat.instances;
++                let moved = false; // some room instance has a per-Gaussian transform
++                for (let i = 0; i < count; i++) moved ||= (palette[i] & 0xffff) !== 0;
++                let matrix: number[] | null = null;
++                if (!moved) { // column-major -> row-major
++                    const d = exportMatrix(roomSplat, settings).data;
++                    matrix = Array.from({ length: 16 }, (_, k) => d[(k % 4) * 4 + Math.floor(k / 4)]);
++                }
++
++                const fs = new MemoryFileSystem();
++                await writeSplatFile(layers, settings, 'ply', 'output.ply', {}, fs);
++                return {
++                    ply: fs.results.get('output.ply'),
++                    provenance: new Int32Array(pairs),
++                    manifest: { layers: kinds, matrix }
++                };
++            });
++
++            const form = new FormData();
++            form.append('ply', new Blob([ply as Uint8Array<ArrayBuffer>]), 'scene.ply');
++            form.append('provenance', new Blob([provenance]), 'provenance.bin');
++            form.append('manifest', JSON.stringify(manifest));
++            const response = await fetch(uploadUrl, { method: 'POST', body: form });
++            const body = await response.json().catch(() => ({}));
++            if (!response.ok) {
++                const detail = body.detail ?? `HTTP ${response.status}`;
++                throw new BridgeError('upload_failed', typeof detail === 'string' ? detail : JSON.stringify(detail));
++            }
++            return body; // {exportId, rows, warnings}
++        }
++    };
++
++    // ---- dispatch: one request at a time, except ping and getStatus
++
++    let chain: Promise<unknown> = Promise.resolve();
++    window.addEventListener('message', (event: MessageEvent) => {
++        const m = event.data;
++        if (event.origin !== location.origin || event.source !== window.parent) return;
++        if (m?.channel !== 'samsplat' || typeof m.id !== 'string' || !TYPES.includes(m.type)) return;
++        if (typeof m.payload !== 'object' || m.payload === null) return;
++
++        const { id, type, payload } = m;
++        const run = async (): Promise<unknown> => {
++            if (type !== 'loadScene' && type !== 'ping' && type !== 'getStatus' && payload.sceneId !== sceneId) {
++                throw new BridgeError('stale_scene', `Editor has scene ${sceneId}, request is for ${payload.sceneId}.`);
++            }
++            return handlers[type](payload);
++        };
++        const instant = type === 'ping' || type === 'getStatus';
++        const result: Promise<unknown> = (instant ? Promise.resolve() : chain).catch((): void => undefined).then(run);
++        if (!instant) chain = result;
++        result.then(
++            (payload) => post({ id, ok: true, payload }),
++            (e) => post({ id, ok: false, error: { code: e.code ?? 'internal', message: String(e.message ?? e) } })
++        );
++    });
++
++    post({ type: 'ready', payload: {} });
++};
++
++export { registerSamsplatBridge };
+diff --git a/src/splat-serialize.ts b/src/splat-serialize.ts
+index 59c55de..65b1177 100644
+--- a/src/splat-serialize.ts
++++ b/src/splat-serialize.ts
+@@ -320,6 +320,14 @@ const filteredIndices = async (splat: Splat, settings: SerializeSettings) => {
+     return result;
+ };
+ 
++// SAMSplat: instance indices writeSplatFile emits per splat, in output order (bridge provenance)
++const exportInstanceOrder = (splats: Splat[], settings: SerializeSettings) =>
++    Promise.all(splats.map((splat) => filteredIndices(splat, settings)));
++
++// SAMSplat: matrix the serializer applies to instances with palette transform 0
++const exportMatrix = (splat: Splat, settings: SerializeSettings) =>
++    new SplatTransformCache(splat, settings.keepWorldTransform).getMat(0);
++
+ type ExportEntry = {
+     splat: Splat;
+     indices: Uint32Array;
+@@ -945,6 +953,8 @@ const serializeSpz = async (splats: Splat[], settings: SpzSettings, fs: FileSyst
+ 
+ export {
+     Writer,
++    exportInstanceOrder,
++    exportMatrix,
+     writeResourceFile,
+     writeSplatFile,
+     serializeSog,
