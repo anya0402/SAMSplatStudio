@@ -177,4 +177,4 @@ Wait for `Uvicorn running on http://127.0.0.1:7860`.
 5. **Export.** Click **Export scene** and download the three files:
    - `scene.ply`: the edited scene
    - `labels.npy`: one label per row of `scene.ply`
-   - `manifest.json`: what went into the scene
+   - `manifest.json`: what went into the scene.
