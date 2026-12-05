@@ -75,7 +75,7 @@ JS_REMOVE = "async (res) => [await SAMSplat.run('removeSelection')]"
 JS_UNDO = "async (res) => [await SAMSplat.run('undoRemoval')]"
 JS_IMPORT = "async (res, furn) => [await SAMSplat.run('importFurniture', JSON.parse(furn)), furn]"
 JS_EXPORT = "async (res) => [await SAMSplat.run('exportScene')]"
-JS_STATUS = """() => [JSON.stringify({ready: !!window.SAMSplat && SAMSplat.isReady(),
+JS_STATUS = """() => [JSON.stringify({ready: !!window.SAMSplat && SAMSplat.isReady(), lost: !!window.SAMSplat && SAMSplat.lostScene(),
   status: window.SAMSplat && SAMSplat.status(), webgpu: !!navigator.gpu, secure: window.isSecureContext})]"""
 
 
@@ -254,6 +254,8 @@ def status_text(snap):
         return f"**Editor not ready:** {why}"
     st = s["status"]
     if not st or not st["room"]:
+        if s.get("lost"):
+            return "**The editor reloaded and lost the scene** (often the browser ran out of GPU memory). Click **Load scene** again."
         return "Editor ready. No scene loaded."
     room = st["room"]
     text = f"Room: {room['total']:,} Gaussians, {room['selected']:,} selected, {room['deleted']:,} removed."
@@ -264,7 +266,10 @@ def status_text(snap):
     return text
 
 
-with gr.Blocks(title="SAMSplat Studio", head='<script src="/samsplat-static/bridge.js"></script>', css=CSS) as demo:
+# ?v=<file time> makes browsers fetch bridge.js again whenever it changes, instead of using a stale cached copy
+BRIDGE = f'<script src="/samsplat-static/bridge.js?v={int((here / "static" / "bridge.js").stat().st_mtime)}"></script>'
+
+with gr.Blocks(title="SAMSplat Studio", head=BRIDGE, css=CSS) as demo:
     # Hidden textboxes carry browser-side values (gr.State is invisible to js steps).
     res = gr.Textbox(visible=False)
     scene_info = gr.Textbox(visible=False)
