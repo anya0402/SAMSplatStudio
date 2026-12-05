@@ -11,6 +11,7 @@ VENDOR = ROOT / "vendor" / "supersplat"
 PATCH = ROOT / "editor-patches" / "0001-samsplat-bridge.patch"
 REPO = "https://github.com/playcanvas/supersplat"
 COMMIT = "7912e1d78b7a98cff26f7c8c2820a784b537819e"  # tag v3.9.2
+NPM = shutil.which("npm")
 
 for tool in ("git", "node", "npm"):
     if not shutil.which(tool):
@@ -31,9 +32,9 @@ already_applied = run("git", "apply", "--reverse", "--check", str(PATCH), check=
 if not already_applied:
     run("git", "apply", str(PATCH))
 
-run("npm", "ci")
+run(NPM, "ci")
 shutil.rmtree(VENDOR / "dist", ignore_errors=True)
-run("npm", "run", "build", env={**os.environ, "BASE_HREF": "/editor/", "BUILD_TYPE": "release"})
+run(NPM, "run", "build", env={**os.environ, "BASE_HREF": "/editor/", "BUILD_TYPE": "release"})
 
 shutil.rmtree(ROOT / "editor-dist", ignore_errors=True)
 shutil.copytree(VENDOR / "dist", ROOT / "editor-dist")

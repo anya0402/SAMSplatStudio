@@ -8,7 +8,7 @@ from fastapi import FastAPI, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from samsplat import scene
+from samsplat import scene, segment
 
 here = Path(__file__).parent
 editor_dir = here.parent / "editor-dist"
@@ -108,6 +108,22 @@ def load(room, labels, names):
 def loaded(res, scene_info):
     gr.Info(f"Loaded {answer(res)['count']:,} Gaussians.")
 
+def auto_segment(room, prompts, n_views, up, progress=gr.Progress()):
+    if not room:
+        raise gr.Error("Choose a room PLY file first.")
+    texts = [p.strip() for p in prompts.split(",") if p.strip()]
+    if not texts:
+        raise gr.Error("Enter at least one object name, e.g. couch, chair, table.")
+    try:
+        labels, names, previews = segment.segment_splat(
+            room, texts, int(n_views), up=segment.UP_AXES[up], progress=progress)
+    except Exception as e:
+        raise gr.Error(f"Segmentation failed: {e}")
+    if not (labels >= 0).any():
+        gr.Warning("Nothing found. Check the previews: if they look upside down, change the Up axis.")
+        return None, None, previews
+    lp, npth = segment.save_result(labels, names)
+    return lp, npth, previews
 
 def reset(confirm, scene_info):
     if not scene_info:
@@ -200,6 +216,14 @@ with gr.Blocks(title="SAMSplat Studio", head='<script src="/samsplat-static/brid
             room_f = gr.File(label="Room PLY (3D Gaussian splat)", height=116, file_types=[".ply"], type="filepath")
             labels_f = gr.File(label="Labels .npy (one int per Gaussian, negative = none)", height=116, file_types=[".npy"], type="filepath")
             names_f = gr.File(label="Segment names .json (optional)", height=116, file_types=[".json"], type="filepath")
+            
+            prompts_tb = gr.Textbox(label="Objects to find (comma-separated)", value="couch, chair, table, bed")
+            with gr.Row():
+                n_views = gr.Slider(10, 80, value=40, step=5, label="Views")
+                up_dd = gr.Dropdown(list(segment.UP_AXES), value="+Z", label="Up axis")
+            auto_btn = gr.Button("Auto-segment with SAM 3", variant="primary")
+            previews = gr.Gallery(label="SAM 3 previews", columns=2, height=220)
+
             load_btn = gr.Button("Load scene", variant="primary")
             segments = gr.CheckboxGroup(label="Segments", choices=[])
             clear_btn = gr.Button("Clear", size="sm")
@@ -216,11 +240,15 @@ with gr.Blocks(title="SAMSplat Studio", head='<script src="/samsplat-static/brid
 
     load_btn.click(load, [room_f, labels_f, names_f], [scene_info, segments]).success(
         loaded, [res, scene_info], None, js=JS_LOAD)
+    auto_btn.click(auto_segment, [room_f, prompts_tb, n_views, up_dd], [labels_f, names_f, previews]).success(
+        load, [room_f, labels_f, names_f], [scene_info, segments]).success(
+        loaded, [res, scene_info], None, js=JS_LOAD)
     reset_btn.click(reset, [confirm, scene_info], [segments, confirm]).success(
         loaded, [res, scene_info], None, js=JS_LOAD)
     segments.input(selected, [res, segments], None, js=JS_SELECT)
     clear_btn.click(lambda: [], None, segments).then(selected, [res, segments], None, js=JS_SELECT)
-    expand_btn.click(expanded, [res], [segments], js=JS_EXPAND)
+    expand_btn.click(expanded, [res], [segments], js=JS_EXPAND).then(
+        selected, [res, segments], None, js=JS_SELECT)
     remove_btn.click(removed, [res], [segments], js=JS_REMOVE)
     undo_btn.click(undone, [res], None, js=JS_UNDO)
     furn_btn.click(add_furniture, [furn_f, furn_seg, scene_info], [furn_info]).success(
