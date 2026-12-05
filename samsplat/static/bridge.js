@@ -11,13 +11,16 @@
     readyPromise = new Promise(r => { resolveReady = r; });
   }
   function markReady() { ready = true; resolveReady(); }
+  // The editor reports which scene it holds. Trust that too: a slow room download (big file over an
+  // SSH tunnel) can outlast the loadScene timeout while the editor still finishes loading.
+  function setStatus(s) { lastStatus = s; if (s && s.sceneId) sceneId = s.sceneId; }
 
   window.addEventListener('message', e => {
     const f = frame(), m = e.data;
     if (e.origin !== location.origin || !f || e.source !== f.contentWindow) return;
     if (!m || m.channel !== 'samsplat') return;
     if (m.type === 'ready') markReady();
-    else if (m.type === 'status') lastStatus = m.payload;
+    else if (m.type === 'status') setStatus(m.payload);
     else if (pending[m.id]) {
       const p = pending[m.id];
       delete pending[m.id];
@@ -49,9 +52,9 @@
       payload = { ...payload, sceneId };
     }
     if (type === 'exportScene') payload.uploadUrl = `/api/scenes/${sceneId}/export`;
-    const result = await send(type, payload, LONG.includes(type) ? 120000 : 30000);
+    const result = await send(type, payload, LONG.includes(type) ? 15 * 60000 : 30000);  // big files over a tunnel are slow
     if (type === 'loadScene') sceneId = payload.sceneId;
-    if (type !== 'getStatus') lastStatus = await send('getStatus', {}, 30000).catch(() => lastStatus);
+    if (type !== 'getStatus') setStatus(await send('getStatus', {}, 30000).catch(() => lastStatus));
     return result;
   }
 

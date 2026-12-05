@@ -1,14 +1,19 @@
-# SAMSplat Studio conda environment (macOS arm64/x86_64 and Linux x86_64/aarch64).
+# SAMSplat Studio app environment, for Linux x86_64 with an NVIDIA GPU.
 #   conda env create -f environment.yml
 #   conda activate samsplat
-# Node.js is only needed to build the SuperSplat editor (scripts/build_editor.py).
+# SAM 3D Objects runs in its own environment ("sam3d-objects"); see README.md.
 name: samsplat
 channels:
+  - nvidia/label/cuda-12.8.1   # CUDA 12.8 toolkit, matching the PyTorch build below
   - conda-forge
 dependencies:
   - python=3.12
   - pip
-  - nodejs>=20.19
   - git
+  - nodejs>=20.19              # only to build the SuperSplat editor (scripts/build_editor.py)
+  - cuda-toolkit=12.8          # nvcc: gsplat compiles its CUDA kernels on first use
   - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cu128
+      - torch==2.9.1+cu128     # CUDA 12.8 build; the default (newest CUDA) build breaks gsplat
+      - torchvision==0.24.1+cu128
       - -r requirements.txt
