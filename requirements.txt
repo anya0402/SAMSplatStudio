@@ -4,3 +4,9 @@ gradio==5.50.0
 numpy
 plyfile
 python-multipart
+torch>=2.7
+torchvision>=0.22
+transformers>=5.1,<6
+huggingface-hub<2
+pillow<12
+pillow-heif

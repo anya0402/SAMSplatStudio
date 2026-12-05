@@ -82,10 +82,10 @@ index ea1c3e8..3ea1905 100644
      const filenameList = url.searchParams.getAll('filename');
 diff --git a/src/samsplat-bridge.ts b/src/samsplat-bridge.ts
 new file mode 100644
-index 0000000..e48f292
+index 0000000..3f56eb1
 --- /dev/null
 +++ b/src/samsplat-bridge.ts
-@@ -0,0 +1,297 @@
+@@ -0,0 +1,298 @@
 +// SAMSplat Studio bridge: postMessage protocol between the embedding page and this editor.
 +//
 +// Row mapping for the room layer: the loader Morton-sorts the PLY, so
@@ -170,8 +170,9 @@ index 0000000..e48f292
 +        }
 +        return v as number[];
 +    };
-+    const requireRoom = () => {
-+        if (!room || !labelByRow) throw new BridgeError('no_scene', 'No room with labels is loaded.');
++    const requireRoom = (needLabels = false) => {
++        if (!room) throw new BridgeError('no_scene', 'No room is loaded.');
++        if (needLabels && !labelByRow) throw new BridgeError('no_labels', 'This scene has no labels file, so segments cannot be selected.');
 +        return room;
 +    };
 +
@@ -244,11 +245,11 @@ index 0000000..e48f292
 +
 +        selectSegments: async (p) => {
 +            const ids = intArray(p.ids);
-+            return { selected: await selectSegments(requireRoom(), ids) };
++            return { selected: await selectSegments(requireRoom(true), ids) };
 +        },
 +
 +        selectionSegments: async () => {
-+            const splat = requireRoom();
++            const splat = requireRoom(true);
 +            const ids = await inQueue(() => {
 +                const { count, sourceRow, flags } = splat.instances;
 +                const found = new Set<number>();

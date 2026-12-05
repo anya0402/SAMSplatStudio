@@ -1,5 +1,6 @@
 """One FastAPI process: Gradio UI at /, SuperSplat editor at /editor/, our API at /api/."""
 import json
+import uuid
 from pathlib import Path
 
 import gradio as gr
@@ -8,7 +9,7 @@ from fastapi import FastAPI, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from samsplat import scene
+from samsplat import sam, scene
 
 here = Path(__file__).parent
 editor_dir = here.parent / "editor-dist"
@@ -138,17 +139,52 @@ def undone(res):
     gr.Info(f"Restored {answer(res)['restored']:,} Gaussians.")
 
 
-def add_furniture(path, segment, scene_info):
+def photo_uploaded(path):
+    if not path:
+        return None, None
+    try:
+        image = sam.load_photo(path)
+    except Exception as e:
+        raise gr.Error(f"Could not open the photo: {e}")
+    return {"image": image, "mask": None, "box": None, "points": [], "labels": []}, image
+
+
+def segment_photo(photo, prompt):
+    if not photo:
+        raise gr.Error("Upload a furniture photo first.")
+    if not prompt.strip():
+        raise gr.Error("Type what the object is, e.g. chair.")
+    mask = sam.text_mask(photo["image"], prompt.strip())
+    if mask is None:
+        raise gr.Error(f"SAM 3 found no '{prompt.strip()}'. Try another word, or click on the object instead.")
+    ys, xs = np.nonzero(mask)
+    photo = {**photo, "mask": mask, "box": [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())],
+             "points": [], "labels": []}  # a new text mask starts a new round of clicks
+    return photo, sam.overlay(photo["image"], mask, [], [])
+
+
+def photo_clicked(photo, mode, evt: gr.SelectData):
+    if not photo:
+        raise gr.Error("Upload a furniture photo first.")
+    points = photo["points"] + [[int(evt.index[0]), int(evt.index[1])]]
+    labels = photo["labels"] + [1 if mode == "add" else 0]
+    mask = sam.click_mask(photo["image"], points, labels, photo["box"])
+    photo = {**photo, "mask": mask, "points": points, "labels": labels}
+    return photo, sam.overlay(photo["image"], mask, points, labels)
+
+
+def add_furniture(photo, prompt, segment, scene_info):
     if not scene_info:
         raise gr.Error("Load a scene first.")
-    if not path:
-        raise gr.Error("Choose a furniture PLY file first.")
+    if not photo or photo["mask"] is None or not photo["mask"].any():
+        raise gr.Error("Make a mask first: type what the object is and press Segment, or click on it.")
+    name = prompt.strip() or "furniture"
     try:
-        f = scene.add_furniture(json.loads(scene_info)["sceneId"], path, Path(path).stem,
-                                None if segment is None else int(segment))
+        ply = sam.generate_splat(photo["image"], photo["mask"], scene.data_dir() / "photos" / uuid.uuid4().hex[:12])
+        f = scene.add_furniture(json.loads(scene_info)["sceneId"], ply, name, None if segment is None else int(segment))
     except Exception as e:
         raise gr.Error(str(e))
-    return json.dumps({"furnitureId": f["id"], "url": f"/api/furniture/{f['id']}.ply", "name": f["name"]})
+    return json.dumps({"furnitureId": f["id"], "url": f"/api/furniture/{f['id']}.ply", "name": f["name"]}), gr.skip()
 
 
 def imported(res, furn):
@@ -191,6 +227,7 @@ with gr.Blocks(title="SAMSplat Studio", head='<script src="/samsplat-static/brid
     scene_info = gr.Textbox(visible=False)
     furn_info = gr.Textbox(visible=False)
     snapshot = gr.Textbox(visible=False)
+    photo = gr.State(None)  # furniture photo: {"image", "mask", "box", "points", "labels"}
 
     with gr.Row(equal_height=False):
         with gr.Column(scale=3, min_width=480):
@@ -208,9 +245,14 @@ with gr.Blocks(title="SAMSplat Studio", head='<script src="/samsplat-static/brid
             undo_btn = gr.Button("Undo last removal", size="sm")
             confirm = gr.Checkbox(label="Confirm: discard all edits")
             reset_btn = gr.Button("Reset to original", size="sm")
-            furn_f = gr.File(label="Furniture PLY", height=116, file_types=[".ply"], type="filepath")
+            photo_f = gr.File(label="Furniture photo (png, jpeg, heic...)", height=116, type="filepath",
+                              file_types=["image", ".heic", ".heif"])
+            prompt = gr.Textbox(label="What is it?", placeholder="e.g. chair")
+            segment_btn = gr.Button("Segment", size="sm")
+            click_mode = gr.Radio(["add", "remove"], value="add", label="Clicking on the photo will")
+            photo_view = gr.Image(label="Mask (click to refine)", interactive=False, type="pil", elem_id="samsplat-photo")
             furn_seg = gr.Number(label="Segment id for this furniture (optional)", value=None, precision=0)
-            furn_btn = gr.Button("Import furniture")
+            furn_btn = gr.Button("Generate 3D furniture and import (takes minutes)")
             export_btn = gr.Button("Export scene", variant="primary")
             files = gr.File(label="Exported files", file_count="multiple", interactive=False)
 
@@ -223,7 +265,12 @@ with gr.Blocks(title="SAMSplat Studio", head='<script src="/samsplat-static/brid
     expand_btn.click(expanded, [res], [segments], js=JS_EXPAND)
     remove_btn.click(removed, [res], [segments], js=JS_REMOVE)
     undo_btn.click(undone, [res], None, js=JS_UNDO)
-    furn_btn.click(add_furniture, [furn_f, furn_seg, scene_info], [furn_info]).success(
+    photo_f.change(photo_uploaded, [photo_f], [photo, photo_view])
+    segment_btn.click(segment_photo, [photo, prompt], [photo, photo_view])
+    prompt.submit(segment_photo, [photo, prompt], [photo, photo_view])
+    photo_view.select(photo_clicked, [photo, click_mode], [photo, photo_view])
+    # photo_view is an output only so its spinner shows while SAM 3D runs
+    furn_btn.click(add_furniture, [photo, prompt, furn_seg, scene_info], [furn_info, photo_view]).success(
         imported, [res, furn_info], None, js=JS_IMPORT)
     export_btn.click(exported, [res], [files], js=JS_EXPORT)
     gr.Timer(1.5).tick(status_text, [snapshot], [status], js=JS_STATUS, show_progress="hidden", queue=False)
