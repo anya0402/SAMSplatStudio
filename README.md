@@ -147,9 +147,6 @@ ls -lh /tmp/test.ply               # a few MB means SAM 3D works
 conda deactivate
 ```
 
-> Meta lists 32 GB of VRAM as the minimum. The app decodes only the Gaussian splat and skips the mesh, which fits in 24 GB.
-> If you still run out of memory, add `downsample_ss_dist: 2` to `checkpoints/hf/pipeline.yaml`. That trades a little detail for memory.
-
 ---
 
 ## 3. Start the app
@@ -160,26 +157,7 @@ cd ~/SAMSplatStudio
 SAM3D_REPO=~/sam-3d-objects python -m samsplat
 ```
 
-Wait for `Uvicorn running on http://127.0.0.1:7860`. To keep it running after you log out, start it inside `tmux` (`tmux new -s samsplat`, detach with Ctrl+B then D).
-
-The first auto-segmentation, photo segmentation and photo → 3D run each download or compile something, so they take longer than later runs.
-
----
-
-## 4. Open it in the browser
-
-The editor uses WebGPU, which browsers only allow on `localhost`/`127.0.0.1` or HTTPS. Don't open the app by the server's IP address.
-
-- **Desktop with a monitor:** open **http://127.0.0.1:7860** in Chrome on the GPU machine. Chrome on Linux may need WebGPU switched on under `chrome://flags/#enable-unsafe-webgpu`.
-- **Remote GPU server (most common):** forward the port from your own computer and use its browser:
-  ```bash
-  # on your laptop; keep this running
-  ssh -N -C -L 7861:127.0.0.1:7860 you@gpu-server
-  ```
-  Then open **http://127.0.0.1:7861** in Chrome on your laptop. The 3D view renders on the laptop; the AI models run on the server.
-  If you use VS Code Remote-SSH, it forwards the port by itself; open the address shown in its *Ports* tab.
-
-The status line at the top of the right panel should say **Editor ready**.
+Wait for `Uvicorn running on http://127.0.0.1:7860`.
 
 ---
 
@@ -200,61 +178,3 @@ The status line at the top of the right panel should say **Editor ready**.
    - `scene.ply`: the edited scene
    - `labels.npy`: one label per row of `scene.ply`
    - `manifest.json`: what went into the scene
-
-### File formats
-
-| File | Format |
-|---|---|
-| Room / furniture `.ply` | Uncompressed 3D Gaussian Splatting PLY (`x y z`, `f_dc_*`, `opacity`, `scale_*`, `rot_*`, optional `f_rest_*`). Plain point clouds and SuperSplat compressed PLYs are rejected with a message. |
-| Labels `.npy` | Integer array with one value per Gaussian, in PLY row order. Negative = no object. |
-| Names `.json` | `{"3": "sofa", "7": "chair"}` or `{"segments": [{"id": 3, "name": "sofa"}]}` |
-
----
-
-## Settings
-
-| Setting | Default | Meaning |
-|---|---|---|
-| `--host`, `--port` | `127.0.0.1`, `7860` | Where the app listens (`python -m samsplat --port 8000`) |
-| `--data-dir` | `./.samsplat-data` | Uploads, generated furniture and exports |
-| `SAM3D_REPO` | `./sam-3d-objects` | Folder of the SAM 3D Objects checkout (must contain `checkpoints/hf/pipeline.yaml`) |
-| `SAM3D_ENV` | `sam3d-objects` | Name of its conda environment |
-| `SAM3D_GPU` | last GPU | GPU used for SAM 3D when there are several |
-| `SAM3_MODEL_ID` | `facebook/sam3` | SAM 3 weights used for photo masks (a Hub id or a local folder) |
-
----
-
-## Troubleshooting
-
-| Problem | Fix |
-|---|---|
-| Browser: "This site can't be reached" | The SSH tunnel isn't running, or you're using the wrong port. Keep the `ssh -L` command open and use the laptop-side port (7861 above). |
-| Status says **Editor not ready** | Open the page via `127.0.0.1`/`localhost` in Chrome or Edge. If it says the editor isn't built, run `python scripts/build_editor.py`. |
-| Big rooms take long to appear | The whole `.ply` travels to the browser, so 100+ MB over a slow tunnel takes minutes. Wait until the room appears before using the buttons. `ssh -C` helps a little. |
-| `gsplat_cuda.so: cannot open shared object file` | gsplat failed to compile. Check that `torch.version.cuda` and `nvcc --version` both say 12.8, then `rm -rf ~/.cache/torch_extensions` and try again. |
-| Generate: "SAM 3D Objects not found" | `SAM3D_REPO` doesn't point at the folder containing `checkpoints/hf/pipeline.yaml`. |
-| Generate fails mentioning `conda` | Start the app from a terminal where `conda activate` works, and check that the env is named `sam3d-objects` (or set `SAM3D_ENV`). |
-| Generate: CUDA out of memory | Add `downsample_ss_dist: 2` to `~/sam-3d-objects/checkpoints/hf/pipeline.yaml`. |
-| SAM 3D install: `pypi.ngc.nvidia.com` errors | Make sure `PIP_CONFIG_FILE=/dev/null` is set in that terminal. |
-| SAM 3D install: "detected CUDA version mismatches PyTorch" | PyTorch got replaced. Set `PIP_CONSTRAINT` as shown and reinstall `torch==2.5.1+cu121`. |
-| SAM 3D install: Python is not 3.11 | `conda activate` didn't work, and pip installed into `base`. Run `conda init bash`, reopen the terminal, and check `which python`. |
-| Model download fails with 401/403 | Your Hugging Face access to that model isn't approved yet, or you aren't logged in (`hf auth login`). |
-
----
-
-## Project layout
-
-```
-samsplat/app.py          web app: API for the editor + Gradio UI
-samsplat/scene.py        PLY/label checks, scene storage, export with label alignment check
-samsplat/segment.py      auto-segmentation: renders views with gsplat, segments them with SAM 3, votes labels onto Gaussians
-samsplat/sam.py          furniture from a photo: SAM 3 masks, then SAM 3D Objects
-samsplat/static/bridge.js  browser side of the app <-> editor messaging
-scripts/build_editor.py  clones SuperSplat v3.9.2, applies editor-patches/, builds editor-dist/
-scripts/sam3d_generate.py  photo + mask -> splat .ply (runs inside the sam3d-objects env)
-editor-patches/          our changes to SuperSplat
-```
-
-## Licenses
-
-SuperSplat is MIT-licensed. SAM 3 and SAM 3D Objects are released by Meta under their own licenses (see their Hugging Face pages). By downloading the weights you accept those terms.
