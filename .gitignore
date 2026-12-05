@@ -3,3 +3,11 @@ __pycache__/
 vendor/
 editor-dist/
 .samsplat-data/
+
+training/third_party/
+training/data/
+training/outputs/
+training/exports/
+training/raw_images/
+training/videos/
+.ipynb_checkpoints/
