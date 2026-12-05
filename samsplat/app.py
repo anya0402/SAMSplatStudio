@@ -98,7 +98,7 @@ def load(room, labels, names):
     except Exception as e:
         raise gr.Error(str(e))
     if not labels:
-        gr.Info("No labels file: semantic selection needs a labels file. SuperSplat's own tools still work.")
+        gr.Info("Scene loaded without segments. Use step 2 to find furniture; SuperSplat's own tools still work.")
     base = f"/api/scenes/{s['id']}"
     info = {"sceneId": s["id"], "roomUrl": base + "/room.ply", "name": s["name"],
             "labelsUrl": base + "/labels.bin" if labels else None}
@@ -109,22 +109,31 @@ def load(room, labels, names):
 def loaded(res, scene_info):
     gr.Info(f"Loaded {answer(res)['count']:,} Gaussians.")
 
-def auto_segment(room, prompts, n_views, up, progress=gr.Progress()):
+N_VIEWS = 40  # camera views SAM 3 looks at; fixed, no UI control
+
+
+def auto_segment(room, prompts, up, progress=gr.Progress()):
     if not room:
         raise gr.Error("Choose a room PLY file first.")
     texts = [p.strip() for p in prompts.split(",") if p.strip()]
     if not texts:
         raise gr.Error("Enter at least one object name, e.g. couch, chair, table.")
     try:
-        labels, names, previews = segment.segment_splat(
-            room, texts, int(n_views), up=segment.UP_AXES[up], progress=progress)
+        labels, names, _ = segment.segment_splat(
+            room, texts, N_VIEWS, up=segment.UP_AXES[up], progress=progress)
     except Exception as e:
         raise gr.Error(f"Segmentation failed: {e}")
     if not (labels >= 0).any():
-        gr.Warning("Nothing found. Check the previews: if they look upside down, change the Up axis.")
-        return None, None, previews
+        gr.Warning("Nothing found. Try other object names, or change the Up axis.")
+        return None, None, "Nothing found."
     lp, npth = segment.save_result(labels, names)
-    return lp, npth, previews
+    return lp, npth, f"Found {int(np.unique(labels[labels >= 0]).size)} segments. Loading the scene..."
+
+
+def clear_labels():
+    """A different room was chosen: drop the old labels and segment list."""
+    return None, None, gr.update(choices=[], value=[])
+
 
 def reset(confirm, scene_info):
     if not scene_info:
@@ -251,7 +260,7 @@ def status_text(snap):
     if st["furniture"]:
         text += " Furniture: " + ", ".join(f"{f['name']} ({f['total']:,})" for f in st["furniture"]) + "."
     if not st["labelsLoaded"]:
-        text += "  \nNo labels: semantic selection needs a labels file."
+        text += "  \nNo segments yet: run step 2."
     return text
 
 
@@ -268,44 +277,57 @@ with gr.Blocks(title="SAMSplat Studio", head='<script src="/samsplat-static/brid
             gr.HTML(IFRAME)
         with gr.Column(scale=1, min_width=340, elem_classes="samsplat-panel"):
             status = gr.Markdown("Starting...")
-            room_f = gr.File(label="Room PLY (3D Gaussian splat)", height=116, file_types=[".ply"], type="filepath")
-            labels_f = gr.File(label="Labels .npy (one int per Gaussian, negative = none)", height=116, file_types=[".npy"], type="filepath")
-            names_f = gr.File(label="Segment names .json (optional)", height=116, file_types=[".json"], type="filepath")
-            
-            prompts_tb = gr.Textbox(label="Objects to find (comma-separated)", value="couch, chair, table, bed")
-            with gr.Row():
-                n_views = gr.Slider(10, 80, value=40, step=5, label="Views")
+
+            with gr.Accordion("1. Load room", open=True):
+                room_f = gr.File(label="Room PLY (3D Gaussian splat)", height=116, file_types=[".ply"], type="filepath")
+                load_btn = gr.Button("Load scene", variant="primary")
+                # filled in by the segmentation step, not by the user
+                labels_f = gr.File(visible=False, type="filepath")
+                names_f = gr.File(visible=False, type="filepath")
+
+            with gr.Accordion("2. Segment furniture", open=True):
+                prompts_tb = gr.Textbox(label="Objects to find (comma-separated)", value="couch, chair, table, bed")
                 up_dd = gr.Dropdown(list(segment.UP_AXES), value="+Z", label="Up axis")
-            auto_btn = gr.Button("Auto-segment with SAM 3", variant="primary")
-            previews = gr.Gallery(label="SAM 3 previews", columns=2, height=220)
+                auto_btn = gr.Button("Segment with SAM 3", variant="primary")
+                # visible on purpose: Gradio draws the progress bar on a visible output
+                seg_status = gr.Textbox(label="Segmentation status", interactive=False, lines=1,
+                                        placeholder="Idle. Progress shows here while SAM 3 runs.")
 
-            load_btn = gr.Button("Load scene", variant="primary")
-            segments = gr.CheckboxGroup(label="Segments", choices=[])
-            clear_btn = gr.Button("Clear", size="sm")
-            expand_btn = gr.Button("Expand editor selection → segments", size="sm")
-            remove_btn = gr.Button("Remove selected", variant="stop")
-            undo_btn = gr.Button("Undo last removal", size="sm")
-            confirm = gr.Checkbox(label="Confirm: discard all edits")
-            reset_btn = gr.Button("Reset to original", size="sm")
-            # a Textbox, not gr.Number: an empty Number is sent as 0, which would label furniture as segment 0
-            furn_seg = gr.Textbox(label="Segment id for new furniture (optional)", placeholder="e.g. 7; empty = none")
-            with gr.Tab("Furniture from photo"):
-                photo_f = gr.File(label="Furniture photo (png, jpeg, heic...)", height=116, type="filepath",
-                                  file_types=["image", ".heic", ".heif"])
-                prompt = gr.Textbox(label="What is it?", placeholder="e.g. chair")
-                segment_btn = gr.Button("Segment", size="sm")
-                click_mode = gr.Radio(["add", "remove"], value="add", label="Clicking on the photo will")
-                photo_view = gr.Image(label="Mask (click to refine)", interactive=False, type="pil", elem_id="samsplat-photo")
-                photo_btn = gr.Button("Generate 3D furniture and import (takes minutes)")
-            with gr.Tab("Furniture from PLY"):
-                ply_f = gr.File(label="Furniture PLY (3D Gaussian splat)", height=116, file_types=[".ply"], type="filepath")
-                ply_btn = gr.Button("Import furniture")
-            export_btn = gr.Button("Export scene", variant="primary")
-            files = gr.File(label="Exported files", file_count="multiple", interactive=False)
+            with gr.Accordion("3. Edit segments", open=True):
+                segments = gr.CheckboxGroup(label="Segments", choices=[])
+                with gr.Row():
+                    clear_btn = gr.Button("Clear", size="sm")
+                    expand_btn = gr.Button("Expand editor selection", size="sm")
+                with gr.Row():
+                    remove_btn = gr.Button("Delete selected", variant="stop")
+                    undo_btn = gr.Button("Undo deletion")
+                confirm = gr.Checkbox(label="Confirm: discard all edits")
+                reset_btn = gr.Button("Reset to original", size="sm")
 
+            with gr.Accordion("4. Add furniture", open=True):
+                # a Textbox, not gr.Number: an empty Number is sent as 0, which would label furniture as segment 0
+                furn_seg = gr.Textbox(label="Segment id for new furniture (optional)", placeholder="e.g. 7; empty = none")
+                with gr.Tab("From PLY"):
+                    ply_f = gr.File(label="Furniture PLY (3D Gaussian splat)", height=116, file_types=[".ply"], type="filepath")
+                    ply_btn = gr.Button("Import furniture")
+                with gr.Tab("From photo"):
+                    photo_f = gr.File(label="Furniture photo (png, jpeg, heic...)", height=116, type="filepath",
+                                      file_types=["image", ".heic", ".heif"])
+                    prompt = gr.Textbox(label="What is it?", placeholder="e.g. chair")
+                    segment_btn = gr.Button("Segment", size="sm")
+                    click_mode = gr.Radio(["add", "remove"], value="add", label="Clicking on the photo will")
+                    photo_view = gr.Image(label="Mask (click to refine)", interactive=False, type="pil", elem_id="samsplat-photo")
+                    photo_btn = gr.Button("Generate 3D furniture and import (takes minutes)")
+
+            with gr.Accordion("5. Export", open=True):
+                export_btn = gr.Button("Export scene", variant="primary")
+                files = gr.File(label="Exported files", file_count="multiple", interactive=False)
+
+    room_f.change(clear_labels, None, [labels_f, names_f, segments])
     load_btn.click(load, [room_f, labels_f, names_f], [scene_info, segments]).success(
         loaded, [res, scene_info], None, js=JS_LOAD)
-    auto_btn.click(auto_segment, [room_f, prompts_tb, n_views, up_dd], [labels_f, names_f, previews]).success(
+    auto_btn.click(auto_segment, [room_f, prompts_tb, up_dd], [labels_f, names_f, seg_status],
+                   show_progress="full", show_progress_on=seg_status).success(
         load, [room_f, labels_f, names_f], [scene_info, segments]).success(
         loaded, [res, scene_info], None, js=JS_LOAD)
     reset_btn.click(reset, [confirm, scene_info], [segments, confirm]).success(
@@ -327,6 +349,7 @@ with gr.Blocks(title="SAMSplat Studio", head='<script src="/samsplat-static/brid
         imported, [res, furn_info], None, js=JS_IMPORT)
     export_btn.click(exported, [res], [files], js=JS_EXPORT)
     gr.Timer(1.5).tick(status_text, [snapshot], [status], js=JS_STATUS, show_progress="hidden", queue=False)
+
 
 
 # ---- mounts ----
