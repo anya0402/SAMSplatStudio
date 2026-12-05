@@ -189,18 +189,36 @@ def photo_clicked(photo, mode, evt: gr.SelectData):
     return photo, sam.overlay(photo["image"], mask, points, labels)
 
 
-def add_furniture(photo, prompt, segment, scene_info):
+def add_furniture(ply, name, segment, scene_info):
+    """Register a furniture PLY with the backend; returns what the editor needs to import it."""
+    segment = segment.strip()
+    if segment and not segment.lstrip("-").isdigit():
+        raise gr.Error("The segment id must be a whole number (or empty).")
+    try:
+        f = scene.add_furniture(json.loads(scene_info)["sceneId"], ply, name, int(segment) if segment else None)
+    except Exception as e:
+        raise gr.Error(str(e))
+    return json.dumps({"furnitureId": f["id"], "url": f"/api/furniture/{f['id']}.ply", "name": f["name"]})
+
+
+def furniture_from_photo(photo, prompt, segment, scene_info):
     if not scene_info:
         raise gr.Error("Load a scene first.")
     if not photo or photo["mask"] is None or not photo["mask"].any():
         raise gr.Error("Make a mask first: type what the object is and press Segment, or click on it.")
-    name = prompt.strip() or "furniture"
     try:
         ply = sam.generate_splat(photo["image"], photo["mask"], scene.data_dir() / "photos" / uuid.uuid4().hex[:12])
-        f = scene.add_furniture(json.loads(scene_info)["sceneId"], ply, name, None if segment is None else int(segment))
     except Exception as e:
         raise gr.Error(str(e))
-    return json.dumps({"furnitureId": f["id"], "url": f"/api/furniture/{f['id']}.ply", "name": f["name"]}), gr.skip()
+    return add_furniture(ply, prompt.strip() or "furniture", segment, scene_info), gr.skip()
+
+
+def furniture_from_ply(path, segment, scene_info):
+    if not scene_info:
+        raise gr.Error("Load a scene first.")
+    if not path:
+        raise gr.Error("Choose a furniture PLY file first.")
+    return add_furniture(path, Path(path).stem, segment, scene_info)
 
 
 def imported(res, furn):
@@ -269,14 +287,19 @@ with gr.Blocks(title="SAMSplat Studio", head='<script src="/samsplat-static/brid
             undo_btn = gr.Button("Undo last removal", size="sm")
             confirm = gr.Checkbox(label="Confirm: discard all edits")
             reset_btn = gr.Button("Reset to original", size="sm")
-            photo_f = gr.File(label="Furniture photo (png, jpeg, heic...)", height=116, type="filepath",
-                              file_types=["image", ".heic", ".heif"])
-            prompt = gr.Textbox(label="What is it?", placeholder="e.g. chair")
-            segment_btn = gr.Button("Segment", size="sm")
-            click_mode = gr.Radio(["add", "remove"], value="add", label="Clicking on the photo will")
-            photo_view = gr.Image(label="Mask (click to refine)", interactive=False, type="pil", elem_id="samsplat-photo")
-            furn_seg = gr.Number(label="Segment id for this furniture (optional)", value=None, precision=0)
-            furn_btn = gr.Button("Generate 3D furniture and import (takes minutes)")
+            # a Textbox, not gr.Number: an empty Number is sent as 0, which would label furniture as segment 0
+            furn_seg = gr.Textbox(label="Segment id for new furniture (optional)", placeholder="e.g. 7; empty = none")
+            with gr.Tab("Furniture from photo"):
+                photo_f = gr.File(label="Furniture photo (png, jpeg, heic...)", height=116, type="filepath",
+                                  file_types=["image", ".heic", ".heif"])
+                prompt = gr.Textbox(label="What is it?", placeholder="e.g. chair")
+                segment_btn = gr.Button("Segment", size="sm")
+                click_mode = gr.Radio(["add", "remove"], value="add", label="Clicking on the photo will")
+                photo_view = gr.Image(label="Mask (click to refine)", interactive=False, type="pil", elem_id="samsplat-photo")
+                photo_btn = gr.Button("Generate 3D furniture and import (takes minutes)")
+            with gr.Tab("Furniture from PLY"):
+                ply_f = gr.File(label="Furniture PLY (3D Gaussian splat)", height=116, file_types=[".ply"], type="filepath")
+                ply_btn = gr.Button("Import furniture")
             export_btn = gr.Button("Export scene", variant="primary")
             files = gr.File(label="Exported files", file_count="multiple", interactive=False)
 
@@ -298,7 +321,9 @@ with gr.Blocks(title="SAMSplat Studio", head='<script src="/samsplat-static/brid
     prompt.submit(segment_photo, [photo, prompt], [photo, photo_view])
     photo_view.select(photo_clicked, [photo, click_mode], [photo, photo_view])
     # photo_view is an output only so its spinner shows while SAM 3D runs
-    furn_btn.click(add_furniture, [photo, prompt, furn_seg, scene_info], [furn_info, photo_view]).success(
+    photo_btn.click(furniture_from_photo, [photo, prompt, furn_seg, scene_info], [furn_info, photo_view]).success(
+        imported, [res, furn_info], None, js=JS_IMPORT)
+    ply_btn.click(furniture_from_ply, [ply_f, furn_seg, scene_info], [furn_info]).success(
         imported, [res, furn_info], None, js=JS_IMPORT)
     export_btn.click(exported, [res], [files], js=JS_EXPORT)
     gr.Timer(1.5).tick(status_text, [snapshot], [status], js=JS_STATUS, show_progress="hidden", queue=False)
