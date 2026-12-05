@@ -10,3 +10,11 @@ transformers>=5.1,<6
 huggingface-hub<2
 pillow<12
 pillow-heif
+# auto-segmentation (samsplat/segment.py): renders the room with gsplat, segments views with Meta's sam3 package
+scipy
+gsplat
+sam3 @ git+https://github.com/facebookresearch/sam3.git
+einops
+pycocotools
+psutil
+setuptools<81
